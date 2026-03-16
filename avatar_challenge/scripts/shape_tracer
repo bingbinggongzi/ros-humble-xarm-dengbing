@@ -1,0 +1,865 @@
+#!/usr/bin/env python3
+
+import math
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import rclpy
+import yaml
+from control_msgs.action import FollowJointTrajectory
+from controller_manager_msgs.srv import (
+    ConfigureController,
+    ListControllers,
+    LoadController,
+    SwitchController,
+)
+from geometry_msgs.msg import Point, Pose
+from moveit_msgs.msg import RobotState
+from moveit_msgs.srv import GetCartesianPath
+from rclpy.action import ActionClient
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import JointState
+from tf_transformations import euler_matrix, quaternion_from_euler
+from visualization_msgs.msg import Marker, MarkerArray
+
+CONTROLLER_NAMES = ("joint_state_broadcaster", "xarm7_traj_controller")
+PLANNING_GROUP = "xarm7"
+END_EFFECTOR_LINK = "link_eef"
+CARTESIAN_STEP = 0.005
+ARC_SAMPLE_STEP = 0.005
+DEFAULT_BSPLINE_DEGREE = 3
+DEFAULT_BSPLINE_SAMPLES = 40
+
+
+@dataclass
+class ShapePlan:
+    name: str
+    start_pose: Pose
+    marker_poses: list[Pose]
+    segments: list[list[Pose]]
+
+
+class ShapeTracer(Node):
+    def __init__(self) -> None:
+        super().__init__("shape_tracer")
+        self.declare_parameter("shapes_file", "")
+
+        marker_qos = QoSProfile(
+            depth=10,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+
+        self._cartesian_path_client = self.create_client(
+            GetCartesianPath, "/compute_cartesian_path"
+        )
+        self._traj_action_client = ActionClient(
+            self, FollowJointTrajectory, "/xarm7_traj_controller/follow_joint_trajectory"
+        )
+        self._list_controllers_client = self.create_client(
+            ListControllers, "/controller_manager/list_controllers"
+        )
+        self._load_controller_client = self.create_client(
+            LoadController, "/controller_manager/load_controller"
+        )
+        self._configure_controller_client = self.create_client(
+            ConfigureController, "/controller_manager/configure_controller"
+        )
+        self._switch_controller_client = self.create_client(
+            SwitchController, "/controller_manager/switch_controller"
+        )
+        self._marker_pub = self.create_publisher(
+            MarkerArray, "visualization_marker_array", marker_qos
+        )
+        self._joint_state_sub = self.create_subscription(
+            JointState, "/joint_states", self._joint_state_cb, 10
+        )
+        self._latest_joint_state: JointState | None = None
+
+    def run(self) -> int:
+        shapes_path = self.get_parameter("shapes_file").get_parameter_value().string_value
+        if not shapes_path:
+            self.get_logger().error("Parameter 'shapes_file' is empty")
+            return 1
+
+        try:
+            shapes = self._load_shapes(Path(shapes_path))
+        except ValueError as exc:
+            self.get_logger().error(str(exc))
+            return 1
+
+        parsed_shapes: list[ShapePlan] = []
+        for shape_index, shape in enumerate(shapes):
+            try:
+                parsed_shapes.append(self._shape_to_plan(shape_index, shape))
+            except ValueError as exc:
+                self.get_logger().error(str(exc))
+                return 1
+
+        self._publish_desired_markers(parsed_shapes)
+
+        if not self._wait_for_services():
+            return 1
+
+        if not self._ensure_controllers_ready():
+            return 1
+
+        if not self._wait_for_trajectory_action():
+            return 1
+
+        if not self._wait_for_joint_states():
+            return 1
+
+        time.sleep(1.0)
+
+        for shape_index, shape_plan in enumerate(parsed_shapes):
+            name = shape_plan.name
+            self.get_logger().info(
+                f"Executing shape {shape_index}: {name} with {len(shape_plan.marker_poses)} sampled points"
+            )
+
+            if not self._execute_cartesian_segment(
+                name, "move to first vertex", [shape_plan.start_pose]
+            ):
+                return 1
+
+            executed_points = [self._pose_to_point(shape_plan.start_pose)]
+            self._publish_executed_markers(shape_index, name, executed_points)
+
+            blended_waypoints = [
+                pose for segment_poses in shape_plan.segments for pose in segment_poses
+            ]
+            if blended_waypoints:
+                if not self._execute_cartesian_segment(
+                    name, "draw blended path", blended_waypoints
+                ):
+                    return 1
+                executed_points.extend(
+                    self._pose_to_point(pose) for pose in blended_waypoints
+                )
+                self._publish_executed_markers(shape_index, name, executed_points)
+
+        self.get_logger().info("Shape tracing completed successfully")
+        return 0
+
+    def _joint_state_cb(self, msg: JointState) -> None:
+        self._latest_joint_state = msg
+
+    def _load_shapes(self, shapes_path: Path) -> list[dict[str, Any]]:
+        if not shapes_path.is_file():
+            raise ValueError(f"Shapes file does not exist: {shapes_path}")
+
+        try:
+            data = yaml.safe_load(shapes_path.read_text())
+        except yaml.YAMLError as exc:
+            raise ValueError(f"Failed to parse YAML file {shapes_path}: {exc}") from exc
+
+        if not isinstance(data, dict):
+            raise ValueError("Shapes YAML must contain a top-level mapping")
+
+        units = data.get("units", {})
+        if units and (
+            units.get("length") != "meters" or units.get("angle") != "radians"
+        ):
+            raise ValueError(
+                "Shapes YAML units must be length=meters and angle=radians"
+            )
+
+        shapes = data.get("shapes")
+        if not isinstance(shapes, list) or not shapes:
+            raise ValueError("Shapes YAML must contain a non-empty 'shapes' list")
+
+        return shapes
+
+    def _wait_for_services(self) -> bool:
+        clients = (
+            self._cartesian_path_client,
+            self._list_controllers_client,
+            self._load_controller_client,
+            self._configure_controller_client,
+            self._switch_controller_client,
+        )
+        for client in clients:
+            while not client.wait_for_service(timeout_sec=1.0):
+                if not rclpy.ok():
+                    self.get_logger().error(
+                        f"Interrupted while waiting for {client.srv_name}"
+                    )
+                    return False
+                self.get_logger().info(f"Waiting for service {client.srv_name}...")
+        return True
+
+    def _wait_for_trajectory_action(self) -> bool:
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if self._traj_action_client.wait_for_server(timeout_sec=1.0):
+                self.get_logger().info(
+                    "/xarm7_traj_controller/follow_joint_trajectory is available"
+                )
+                return True
+            if not rclpy.ok():
+                self.get_logger().error("Interrupted while waiting for trajectory action")
+                return False
+            self.get_logger().info(
+                "Waiting for /xarm7_traj_controller/follow_joint_trajectory..."
+            )
+        self.get_logger().error(
+            "Timed out waiting for /xarm7_traj_controller/follow_joint_trajectory"
+        )
+        return False
+
+    def _wait_for_joint_states(self) -> bool:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if self._latest_joint_state is not None and self._latest_joint_state.name:
+                self.get_logger().info("Received joint state updates")
+                return True
+            rclpy.spin_once(self, timeout_sec=0.2)
+        self.get_logger().error("Timed out waiting for /joint_states")
+        return False
+
+    def _ensure_controllers_ready(self) -> bool:
+        deadline = time.monotonic() + 20.0
+
+        while time.monotonic() < deadline:
+            states = self._list_controller_states()
+            if states is None:
+                time.sleep(0.5)
+                continue
+
+            if all(states.get(name) == "active" for name in CONTROLLER_NAMES):
+                self.get_logger().info("Required controllers are active")
+                return True
+
+            for controller_name in CONTROLLER_NAMES:
+                state = states.get(controller_name)
+                if state is None:
+                    self._try_load_controller(controller_name)
+
+            states = self._list_controller_states()
+            if states is None:
+                time.sleep(0.5)
+                continue
+
+            for controller_name in CONTROLLER_NAMES:
+                state = states.get(controller_name)
+                if state == "unconfigured":
+                    self._try_configure_controller(controller_name)
+
+            states = self._list_controller_states()
+            if states is None:
+                time.sleep(0.5)
+                continue
+
+            to_activate = [
+                controller_name
+                for controller_name in CONTROLLER_NAMES
+                if states.get(controller_name) == "inactive"
+            ]
+            if to_activate:
+                self._try_activate_controllers(to_activate)
+
+            self.get_logger().info(
+                "Controller states: "
+                + ", ".join(
+                    f"{name}={states.get(name, 'missing')}" for name in CONTROLLER_NAMES
+                )
+            )
+            time.sleep(0.5)
+
+        self.get_logger().error("Timed out waiting for controllers to become active")
+        return False
+
+    def _list_controller_states(self) -> dict[str, str] | None:
+        response = self._call_service(
+            self._list_controllers_client,
+            ListControllers.Request(),
+            "list controllers",
+        )
+        if response is None:
+            return None
+        return {controller.name: controller.state for controller in response.controller}
+
+    def _try_load_controller(self, controller_name: str) -> None:
+        request = LoadController.Request()
+        request.name = controller_name
+        response = self._call_service(
+            self._load_controller_client,
+            request,
+            f"load controller {controller_name}",
+        )
+        if response is not None and response.ok:
+            self.get_logger().info(f"Loaded controller {controller_name}")
+
+    def _try_configure_controller(self, controller_name: str) -> None:
+        request = ConfigureController.Request()
+        request.name = controller_name
+        response = self._call_service(
+            self._configure_controller_client,
+            request,
+            f"configure controller {controller_name}",
+        )
+        if response is not None and response.ok:
+            self.get_logger().info(f"Configured controller {controller_name}")
+
+    def _try_activate_controllers(self, controller_names: list[str]) -> None:
+        request = SwitchController.Request()
+        request.activate_controllers = controller_names
+        request.deactivate_controllers = []
+        request.strictness = SwitchController.Request.STRICT
+        request.activate_asap = True
+        response = self._call_service(
+            self._switch_controller_client,
+            request,
+            f"activate controllers {', '.join(controller_names)}",
+        )
+        if response is not None and response.ok:
+            self.get_logger().info(
+                f"Activated controllers: {', '.join(controller_names)}"
+            )
+
+    def _shape_to_plan(self, shape_index: int, shape: dict[str, Any]) -> ShapePlan:
+        if not isinstance(shape, dict):
+            raise ValueError(f"Shape {shape_index} must be a mapping")
+
+        name = str(shape.get("name", f"shape_{shape_index}"))
+
+        start_pose = shape.get("start_pose")
+        if not isinstance(start_pose, dict):
+            raise ValueError(f"Shape {name} is missing a valid start_pose")
+
+        position = start_pose.get("position")
+        rpy = start_pose.get("rpy")
+        if not isinstance(position, dict) or not isinstance(rpy, dict):
+            raise ValueError(
+                f"Shape {name} start_pose must include position and rpy mappings"
+            )
+
+        try:
+            px = float(position["x"])
+            py = float(position["y"])
+            pz = float(position["z"])
+            roll = float(rpy["roll"])
+            pitch = float(rpy["pitch"])
+            yaw = float(rpy["yaw"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Shape {name} start_pose position/rpy values are invalid"
+            ) from exc
+
+        vertices_raw = shape.get("vertices")
+        segments_raw = shape.get("segments")
+        if vertices_raw is not None and segments_raw is not None:
+            raise ValueError(
+                f"Shape {name} must define either 'vertices' or 'segments', not both"
+            )
+        if vertices_raw is None and segments_raw is None:
+            raise ValueError(
+                f"Shape {name} must define either a 'vertices' list or a 'segments' list"
+            )
+
+        local_start = (0.0, 0.0)
+        local_segments: list[list[tuple[float, float]]] = []
+        local_path_points: list[tuple[float, float]] = [local_start]
+
+        if vertices_raw is not None:
+            if not isinstance(vertices_raw, list) or len(vertices_raw) < 2:
+                raise ValueError(f"Shape {name} must define at least two vertices")
+            vertices = [
+                self._parse_xy_pair(vertex, f"Shape {name} vertex {vertex_index}")
+                for vertex_index, vertex in enumerate(vertices_raw)
+            ]
+            if not (
+                math.isclose(vertices[0][0], 0.0, abs_tol=1e-9)
+                and math.isclose(vertices[0][1], 0.0, abs_tol=1e-9)
+            ):
+                raise ValueError(f"Shape {name} must start at vertex (0.0, 0.0)")
+            for vertex in vertices[1:]:
+                local_segments.append([vertex])
+                local_path_points.append(vertex)
+        else:
+            if not isinstance(segments_raw, list) or not segments_raw:
+                raise ValueError(f"Shape {name} must define a non-empty 'segments' list")
+            current_point = local_start
+            for segment_index, segment in enumerate(segments_raw):
+                expanded_segment = self._expand_segment(
+                    name, segment_index, current_point, segment
+                )
+                local_segments.append(expanded_segment)
+                local_path_points.extend(expanded_segment)
+                current_point = expanded_segment[-1]
+
+        orientation = quaternion_from_euler(roll, pitch, yaw)
+        transform = euler_matrix(roll, pitch, yaw, axes="sxyz")
+
+        start_pose_msg = self._make_pose(
+            local_start, px, py, pz, transform, orientation
+        )
+        marker_poses = [
+            self._make_pose(point, px, py, pz, transform, orientation)
+            for point in local_path_points
+        ]
+        segments = [
+            [
+                self._make_pose(point, px, py, pz, transform, orientation)
+                for point in segment
+            ]
+            for segment in local_segments
+        ]
+
+        return ShapePlan(
+            name=name,
+            start_pose=start_pose_msg,
+            marker_poses=marker_poses,
+            segments=segments,
+        )
+
+    def _parse_xy_pair(self, value: Any, context: str) -> tuple[float, float]:
+        if not isinstance(value, list) or len(value) != 2:
+            raise ValueError(f"{context} must be a two-item list")
+        try:
+            return float(value[0]), float(value[1])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{context} contains non-numeric values") from exc
+
+    def _expand_segment(
+        self,
+        shape_name: str,
+        segment_index: int,
+        current_point: tuple[float, float],
+        segment: Any,
+    ) -> list[tuple[float, float]]:
+        if not isinstance(segment, dict):
+            raise ValueError(
+                f"Shape {shape_name} segment {segment_index} must be a mapping"
+            )
+
+        segment_type = segment.get("type")
+        if segment_type == "line":
+            end = self._parse_xy_pair(
+                segment.get("end"),
+                f"Shape {shape_name} line segment {segment_index} end",
+            )
+            return [end]
+
+        if segment_type == "arc":
+            end = self._parse_xy_pair(
+                segment.get("end"),
+                f"Shape {shape_name} arc segment {segment_index} end",
+            )
+            center = self._parse_xy_pair(
+                segment.get("center"),
+                f"Shape {shape_name} arc segment {segment_index} center",
+            )
+            clockwise = bool(segment.get("clockwise", False))
+            return self._sample_arc(
+                shape_name, segment_index, current_point, end, center, clockwise
+            )
+
+        if segment_type == "bspline":
+            control_points_raw = segment.get("control_points")
+            if not isinstance(control_points_raw, list) or len(control_points_raw) < 2:
+                raise ValueError(
+                    f"Shape {shape_name} bspline segment {segment_index} must define at least two control points"
+                )
+            control_points = [
+                self._parse_xy_pair(
+                    point,
+                    f"Shape {shape_name} bspline segment {segment_index} control point {point_index}",
+                )
+                for point_index, point in enumerate(control_points_raw)
+            ]
+            degree = int(segment.get("degree", DEFAULT_BSPLINE_DEGREE))
+            samples = int(segment.get("samples", DEFAULT_BSPLINE_SAMPLES))
+            return self._sample_bspline(
+                shape_name,
+                segment_index,
+                current_point,
+                control_points,
+                degree,
+                samples,
+            )
+
+        raise ValueError(
+            f"Shape {shape_name} segment {segment_index} has unsupported type '{segment_type}'"
+        )
+
+    def _sample_arc(
+        self,
+        shape_name: str,
+        segment_index: int,
+        start: tuple[float, float],
+        end: tuple[float, float],
+        center: tuple[float, float],
+        clockwise: bool,
+    ) -> list[tuple[float, float]]:
+        start_radius = math.hypot(start[0] - center[0], start[1] - center[1])
+        end_radius = math.hypot(end[0] - center[0], end[1] - center[1])
+        if start_radius <= 1e-9 or end_radius <= 1e-9:
+            raise ValueError(
+                f"Shape {shape_name} arc segment {segment_index} must have a non-zero radius"
+            )
+        if not math.isclose(start_radius, end_radius, rel_tol=1e-6, abs_tol=1e-6):
+            raise ValueError(
+                f"Shape {shape_name} arc segment {segment_index} start and end must be on the same circle"
+            )
+
+        start_angle = math.atan2(start[1] - center[1], start[0] - center[0])
+        end_angle = math.atan2(end[1] - center[1], end[0] - center[0])
+
+        if clockwise:
+            if end_angle >= start_angle:
+                end_angle -= 2.0 * math.pi
+        else:
+            if end_angle <= start_angle:
+                end_angle += 2.0 * math.pi
+
+        sweep = end_angle - start_angle
+        if math.isclose(sweep, 0.0, abs_tol=1e-9):
+            raise ValueError(
+                f"Shape {shape_name} arc segment {segment_index} must sweep a non-zero angle"
+            )
+
+        arc_length = abs(sweep) * start_radius
+        samples = max(2, int(math.ceil(arc_length / ARC_SAMPLE_STEP)))
+        sampled_points: list[tuple[float, float]] = []
+        for sample_index in range(1, samples + 1):
+            ratio = sample_index / samples
+            angle = start_angle + sweep * ratio
+            sampled_points.append(
+                (
+                    center[0] + start_radius * math.cos(angle),
+                    center[1] + start_radius * math.sin(angle),
+                )
+            )
+        return sampled_points
+
+    def _sample_bspline(
+        self,
+        shape_name: str,
+        segment_index: int,
+        start: tuple[float, float],
+        control_points: list[tuple[float, float]],
+        degree: int,
+        samples: int,
+    ) -> list[tuple[float, float]]:
+        if degree < 1:
+            raise ValueError(
+                f"Shape {shape_name} bspline segment {segment_index} degree must be at least 1"
+            )
+        if samples < 2:
+            raise ValueError(
+                f"Shape {shape_name} bspline segment {segment_index} samples must be at least 2"
+            )
+
+        spline_points = [start] + control_points
+        point_count = len(spline_points)
+        if point_count < degree + 1:
+            raise ValueError(
+                f"Shape {shape_name} bspline segment {segment_index} needs at least degree + 1 control points including the current point"
+            )
+
+        knot_vector = self._make_clamped_uniform_knot_vector(point_count, degree)
+        sampled_points: list[tuple[float, float]] = []
+        for sample_index in range(1, samples + 1):
+            parameter = sample_index / samples
+            sampled_points.append(
+                self._evaluate_bspline(spline_points, degree, knot_vector, parameter)
+            )
+        return sampled_points
+
+    def _make_clamped_uniform_knot_vector(
+        self, point_count: int, degree: int
+    ) -> list[float]:
+        knot_count = point_count + degree + 1
+        interior_count = knot_count - 2 * (degree + 1)
+        knots: list[float] = [0.0] * (degree + 1)
+        if interior_count > 0:
+            step = 1.0 / (interior_count + 1)
+            for index in range(1, interior_count + 1):
+                knots.append(index * step)
+        knots.extend([1.0] * (degree + 1))
+        return knots
+
+    def _evaluate_bspline(
+        self,
+        control_points: list[tuple[float, float]],
+        degree: int,
+        knot_vector: list[float],
+        parameter: float,
+    ) -> tuple[float, float]:
+        parameter = min(max(parameter, 0.0), 1.0)
+        if math.isclose(parameter, 1.0, abs_tol=1e-12):
+            return control_points[-1]
+
+        span = self._find_knot_span(control_points, degree, knot_vector, parameter)
+        work_points = [
+            [control_points[span - degree + index][0], control_points[span - degree + index][1]]
+            for index in range(degree + 1)
+        ]
+
+        for level in range(1, degree + 1):
+            for index in range(degree, level - 1, -1):
+                knot_index = span - degree + index
+                left = knot_vector[knot_index]
+                right = knot_vector[knot_index + degree - level + 1]
+                if math.isclose(right, left, abs_tol=1e-12):
+                    alpha = 0.0
+                else:
+                    alpha = (parameter - left) / (right - left)
+                work_points[index][0] = (
+                    (1.0 - alpha) * work_points[index - 1][0]
+                    + alpha * work_points[index][0]
+                )
+                work_points[index][1] = (
+                    (1.0 - alpha) * work_points[index - 1][1]
+                    + alpha * work_points[index][1]
+                )
+
+        return work_points[degree][0], work_points[degree][1]
+
+    def _find_knot_span(
+        self,
+        control_points: list[tuple[float, float]],
+        degree: int,
+        knot_vector: list[float],
+        parameter: float,
+    ) -> int:
+        point_count = len(control_points)
+        upper = point_count - 1
+        if parameter >= knot_vector[upper + 1]:
+            return upper
+
+        low = degree
+        high = upper + 1
+        span = (low + high) // 2
+        while parameter < knot_vector[span] or parameter >= knot_vector[span + 1]:
+            if parameter < knot_vector[span]:
+                high = span
+            else:
+                low = span
+            span = (low + high) // 2
+        return span
+
+    def _make_pose(
+        self,
+        point: tuple[float, float],
+        px: float,
+        py: float,
+        pz: float,
+        transform,
+        orientation,
+    ) -> Pose:
+        u, v = point
+        pose = Pose()
+        pose.position.x = px + transform[0][0] * u + transform[0][1] * v
+        pose.position.y = py + transform[1][0] * u + transform[1][1] * v
+        pose.position.z = pz + transform[2][0] * u + transform[2][1] * v
+        pose.orientation.x = float(orientation[0])
+        pose.orientation.y = float(orientation[1])
+        pose.orientation.z = float(orientation[2])
+        pose.orientation.w = float(orientation[3])
+        return pose
+
+    def _publish_desired_markers(
+        self, shapes: list[ShapePlan]
+    ) -> None:
+        marker_array = MarkerArray()
+        for shape_index, shape in enumerate(shapes):
+            name = shape.name
+            desired_line = Marker()
+            desired_line.header.frame_id = "world"
+            desired_line.header.stamp = self.get_clock().now().to_msg()
+            desired_line.ns = f"{name}_desired_path"
+            desired_line.id = shape_index * 10
+            desired_line.type = Marker.LINE_STRIP
+            desired_line.action = Marker.ADD
+            desired_line.pose.orientation.w = 1.0
+            desired_line.scale.x = 0.012
+            desired_line.color.r = 0.0
+            desired_line.color.g = 0.85
+            desired_line.color.b = 1.0
+            desired_line.color.a = 1.0
+            desired_line.points = [
+                self._pose_to_point(pose) for pose in shape.marker_poses
+            ]
+
+            desired_vertices = Marker()
+            desired_vertices.header.frame_id = "world"
+            desired_vertices.header.stamp = desired_line.header.stamp
+            desired_vertices.ns = f"{name}_vertices"
+            desired_vertices.id = shape_index * 10 + 1
+            desired_vertices.type = Marker.SPHERE_LIST
+            desired_vertices.action = Marker.ADD
+            desired_vertices.pose.orientation.w = 1.0
+            desired_vertices.scale.x = 0.024
+            desired_vertices.scale.y = 0.024
+            desired_vertices.scale.z = 0.024
+            desired_vertices.color.r = 1.0
+            desired_vertices.color.g = 0.45
+            desired_vertices.color.b = 0.0
+            desired_vertices.color.a = 1.0
+            desired_vertices.points = list(desired_line.points)
+
+            marker_array.markers.extend([desired_line, desired_vertices])
+
+        self._marker_pub.publish(marker_array)
+
+    def _publish_executed_markers(
+        self, shape_index: int, name: str, executed_points: list[Point]
+    ) -> None:
+        marker_array = MarkerArray()
+
+        executed_line = Marker()
+        executed_line.header.frame_id = "world"
+        executed_line.header.stamp = self.get_clock().now().to_msg()
+        executed_line.ns = f"{name}_executed_path"
+        executed_line.id = shape_index * 10 + 2
+        executed_line.type = Marker.LINE_STRIP
+        executed_line.action = Marker.ADD
+        executed_line.pose.orientation.w = 1.0
+        executed_line.scale.x = 0.016
+        executed_line.color.r = 0.2
+        executed_line.color.g = 1.0
+        executed_line.color.b = 0.1
+        executed_line.color.a = 1.0
+        executed_line.points = list(executed_points)
+
+        executed_vertices = Marker()
+        executed_vertices.header.frame_id = "world"
+        executed_vertices.header.stamp = executed_line.header.stamp
+        executed_vertices.ns = f"{name}_executed_points"
+        executed_vertices.id = shape_index * 10 + 3
+        executed_vertices.type = Marker.SPHERE_LIST
+        executed_vertices.action = Marker.ADD
+        executed_vertices.pose.orientation.w = 1.0
+        executed_vertices.scale.x = 0.03
+        executed_vertices.scale.y = 0.03
+        executed_vertices.scale.z = 0.03
+        executed_vertices.color.r = 0.35
+        executed_vertices.color.g = 1.0
+        executed_vertices.color.b = 0.2
+        executed_vertices.color.a = 1.0
+        executed_vertices.points = list(executed_points)
+
+        marker_array.markers.extend([executed_line, executed_vertices])
+        self._marker_pub.publish(marker_array)
+
+    def _pose_to_point(self, pose: Pose) -> Point:
+        point = Point()
+        point.x = pose.position.x
+        point.y = pose.position.y
+        point.z = pose.position.z
+        return point
+
+    def _current_robot_state(self) -> RobotState:
+        if self._latest_joint_state is None:
+            raise RuntimeError("Joint state is unavailable")
+        state = RobotState()
+        state.joint_state = self._latest_joint_state
+        state.is_diff = False
+        return state
+
+    def _execute_cartesian_segment(
+        self, shape_name: str, context: str, target_pose: list[Pose]
+    ) -> bool:
+        request = GetCartesianPath.Request()
+        request.header.frame_id = "world"
+        request.start_state = self._current_robot_state()
+        request.group_name = PLANNING_GROUP
+        request.link_name = END_EFFECTOR_LINK
+        request.waypoints = target_pose
+        request.max_step = CARTESIAN_STEP
+        request.jump_threshold = 0.0
+        request.prismatic_jump_threshold = 0.0
+        request.revolute_jump_threshold = 0.0
+        request.avoid_collisions = True
+
+        response = self._call_service(
+            self._cartesian_path_client,
+            request,
+            f"{shape_name}: {context} cartesian plan",
+        )
+        if response is None:
+            self.get_logger().error(f"{shape_name}: {context} failed during planning")
+            return False
+        if response.error_code.val != 1:
+            self.get_logger().error(
+                f"{shape_name}: {context} MoveIt returned error code {response.error_code.val}"
+            )
+            return False
+        if response.fraction < 0.999:
+            self.get_logger().error(
+                f"{shape_name}: {context} produced incomplete cartesian path fraction={response.fraction:.3f}"
+            )
+            return False
+        if not response.solution.joint_trajectory.points:
+            self.get_logger().error(
+                f"{shape_name}: {context} produced an empty joint trajectory"
+            )
+            return False
+
+        return self._execute_joint_trajectory(
+            shape_name, context, response.solution.joint_trajectory
+        )
+
+    def _execute_joint_trajectory(self, shape_name: str, context: str, trajectory) -> bool:
+        goal_msg = FollowJointTrajectory.Goal()
+        goal_msg.trajectory = trajectory
+
+        goal_future = self._traj_action_client.send_goal_async(goal_msg)
+        rclpy.spin_until_future_complete(self, goal_future)
+        if goal_future.exception() is not None:
+            self.get_logger().error(
+                f"{shape_name}: {context} action send failed: {goal_future.exception()}"
+            )
+            return False
+
+        goal_handle = goal_future.result()
+        if goal_handle is None or not goal_handle.accepted:
+            self.get_logger().error(f"{shape_name}: {context} trajectory goal rejected")
+            return False
+
+        result_future = goal_handle.get_result_async()
+        rclpy.spin_until_future_complete(self, result_future)
+        if result_future.exception() is not None:
+            self.get_logger().error(
+                f"{shape_name}: {context} action result failed: {result_future.exception()}"
+            )
+            return False
+
+        result = result_future.result().result
+        if result.error_code != FollowJointTrajectory.Result.SUCCESSFUL:
+            self.get_logger().error(
+                f"{shape_name}: {context} controller execution failed: "
+                f"{result.error_code} {result.error_string}"
+            )
+            return False
+
+        return True
+
+    def _call_service(self, client: Any, request: Any, context: str) -> Any | None:
+        future = client.call_async(request)
+        rclpy.spin_until_future_complete(self, future)
+        if future.exception() is not None:
+            self.get_logger().error(f"{context} raised an exception: {future.exception()}")
+            return None
+        return future.result()
+
+
+def main() -> int:
+    rclpy.init()
+    node = ShapeTracer()
+    try:
+        return node.run()
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
